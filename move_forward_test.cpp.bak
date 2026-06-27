@@ -1,0 +1,36 @@
+/*
+ * Smorphi2 - Move Forward functionality test
+ *
+ * Verifies the drive system: configures the robot into the "I" (straight)
+ * shape, drives forward for 2 s, stops for 2 s, and repeats.
+ *
+ * Speed is a percentage (0-100). Start low (40) for a safe first test.
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <smorphi.h>
+
+Smorphi my_robot;
+
+const int DRIVE_SPEED = 40;   // % of max speed (0-100)
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+
+  my_robot.BeginSmorphi();    // init motor shields + I/O expanders
+  my_robot.I();               // lock modules into the straight "I" shape
+
+  Serial.println("Smorphi ready - starting forward test");
+}
+
+void loop() {
+  Serial.println("Forward");
+  my_robot.MoveForward(DRIVE_SPEED);
+  delay(2000);
+
+  Serial.println("Stop");
+  my_robot.stopSmorphi();
+  delay(2000);
+}
