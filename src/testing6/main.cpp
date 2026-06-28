@@ -3,6 +3,16 @@
 #include <smorphi_single.h>
 #include <Encoder.h>
 
+/*
+ * What to do now:
+ * Do not add more logic. Test and tune only these:
+ * 1. ROTATE_LEFT_90_MS
+ * 2. ROTATE_RIGHT_90_MS
+ * 3. TICKS_PER_CM
+ * 4. EMERGENCY_FRONT_CM
+ * 5. AFTER_TURN_FORWARD_CM
+ */
+
 Smorphi_single my_robot;
 
 extern Adafruit_DCMotor *M11;  // front-left
@@ -19,14 +29,20 @@ const float MAX_VALID_CM = 80.0;
 const float DEFAULT_WALL_TARGET_CM = 10.0;
 const unsigned long CALIBRATION_MS = 5000;
 const unsigned long CALIBRATION_SAMPLE_MS = 100;
+const int ULTRASONIC_FILTER_SAMPLES = 3;
+const unsigned long ULTRASONIC_SAMPLE_DELAY_MS = 5;
+const int LEFT_OPEN_CONFIRM_COUNT = 3;
 const float RANGE_MARGIN_CM = 0.5;
 const float FRONT_BLOCKED_MARGIN_CM = 5.0;
-const float SIDE_STRONG_CORRECTION_CM = 15.0;
+const float FRONT_CAUTION_CM = 16.0;
+const float SIDE_STRONG_CORRECTION_CM = 13.0;
 const float SIDE_WALL_MISSING_CM = 22.0;
+const float EMERGENCY_FRONT_CM = 6.5;
+const float EMERGENCY_BACK_CM = 4.0;
 
 const int FORWARD_SPEED = 35;
 const int CORRECTION_FORWARD_SPEED = 35;
-const int SEARCH_FORWARD_SPEED = 25;
+const int FRONT_CAUTION_SPEED = 20;
 const float KP_LEFT_WALL = 16.0;
 const float KD_LEFT_WALL = 2.0;
 const int MIN_TURN_SPEED = 65;
@@ -43,7 +59,8 @@ const float W_LIMIT = 1.0;
 
 const int PIVOT_PWM = 95;
 const int PIVOT_START_PWM = 55;
-const unsigned long ROTATE_90_MS = 1500;
+const unsigned long ROTATE_LEFT_90_MS = 1500;
+const unsigned long ROTATE_RIGHT_90_MS = 1500;
 const unsigned long RAMP_STEP_MS = 25;
 
 const float FL_TRIM = 1.00;
@@ -51,8 +68,8 @@ const float FR_TRIM = 1.00;
 const float RL_TRIM = 1.00;
 const float RR_TRIM = 1.00;
 
-const float OPENING_ADVANCE_CM =7.0;
-const float AFTER_TURN_FORWARD_CM = 7.0;
+const float OPENING_ADVANCE_CM = 5.0;
+const float AFTER_TURN_FORWARD_CM = 10.0;
 struct SensorRange {
   float target;
   float minValue;
@@ -65,6 +82,9 @@ SensorRange frontRange = {DEFAULT_WALL_TARGET_CM, 0.0, 15.0, 15.0, 0};
 SensorRange leftRange = {DEFAULT_WALL_TARGET_CM, 9.0, 11.0, 35.0, 0};
 SensorRange rightRange = {DEFAULT_WALL_TARGET_CM, 9.0, 11.0, 35.0, 0};
 
+int leftOpenCount = 0;
+
+float readUltrasonicCmRaw(uint8_t echoPin);
 float readUltrasonicCm(uint8_t echoPin);
 bool frontBlocked(float front);
 
@@ -160,11 +180,11 @@ void rotateFor(bool left, unsigned long durationMs, int targetPwm = PIVOT_PWM) {
 }
 
 void rotateLeft90() {
-  rotateFor(true, ROTATE_90_MS);
+  rotateFor(true, ROTATE_LEFT_90_MS);
 }
 
 void rotateRight90() {
-  rotateFor(false, ROTATE_90_MS);
+  rotateFor(false, ROTATE_RIGHT_90_MS);
 }
 
 void moveStraightDistance(float distanceCm, int speed, int directionSign) {
@@ -180,7 +200,7 @@ void moveStraightDistance(float distanceCm, int speed, int directionSign) {
     long r3 = ticks_M3;
     interrupts();
 
-    avg = (l1 + r2 + r3 + l4) / 4;
+    avg = (labs(l1) + labs(r2) + labs(r3) + labs(l4)) / 4;
     long remaining = target - avg;
     int cmdSpeed = (remaining < target / 4) ? max(speed / 2, MIN_DISTANCE_SPEED) : speed;
     float vx = directionSign * cmdSpeed * (1.1f / 100.0f);
@@ -195,6 +215,18 @@ void moveStraightDistance(float distanceCm, int speed, int directionSign) {
 
 void moveForward(float distanceCm, int speed = DISTANCE_SPEED) {
   moveStraightDistance(distanceCm, speed, 1);
+}
+
+void emergencyEscape() {
+  Serial.println(F("EMERGENCY: front too close, escaping"));
+  stopRobot();
+  delay(100);
+  moveStraightDistance(EMERGENCY_BACK_CM, 25, -1);
+  stopRobot();
+  delay(100);
+  rotateRight90();
+  stopRobot();
+  delay(100);
 }
 
 bool moveForwardCheckingFront(float distanceCm, int speed = DISTANCE_SPEED) {
@@ -224,7 +256,7 @@ bool moveForwardCheckingFront(float distanceCm, int speed = DISTANCE_SPEED) {
     long r3 = ticks_M3;
     interrupts();
 
-    avg = (l1 + r2 + r3 + l4) / 4;
+    avg = (labs(l1) + labs(r2) + labs(r3) + labs(l4)) / 4;
     long remaining = target - avg;
     int cmdSpeed = (remaining < target / 4) ? max(speed / 2, MIN_DISTANCE_SPEED) : speed;
     float vx = cmdSpeed * (1.1f / 100.0f);
@@ -238,7 +270,7 @@ bool moveForwardCheckingFront(float distanceCm, int speed = DISTANCE_SPEED) {
   return true;
 }
 
-float readUltrasonicCm(uint8_t echoPin) {
+float readUltrasonicCmRaw(uint8_t echoPin) {
   digitalWrite(TRIG_ALL, LOW);
   delayMicroseconds(3);
   digitalWrite(TRIG_ALL, HIGH);
@@ -253,6 +285,29 @@ float readUltrasonicCm(uint8_t echoPin) {
   }
 
   return duration / 58.0;
+}
+
+float readUltrasonicCm(uint8_t echoPin) {
+  float samples[ULTRASONIC_FILTER_SAMPLES];
+
+  for (int i = 0; i < ULTRASONIC_FILTER_SAMPLES; i++) {
+    samples[i] = readUltrasonicCmRaw(echoPin);
+    if (i < ULTRASONIC_FILTER_SAMPLES - 1) {
+      delay(ULTRASONIC_SAMPLE_DELAY_MS);
+    }
+  }
+
+  for (int i = 0; i < ULTRASONIC_FILTER_SAMPLES - 1; i++) {
+    for (int j = i + 1; j < ULTRASONIC_FILTER_SAMPLES; j++) {
+      if (samples[j] < samples[i]) {
+        float temp = samples[i];
+        samples[i] = samples[j];
+        samples[j] = temp;
+      }
+    }
+  }
+
+  return samples[ULTRASONIC_FILTER_SAMPLES / 2];
 }
 
 void addSample(SensorRange &range, float value) {
@@ -376,7 +431,7 @@ void handleFrontBlocked(float right) {
   if (rightWallLost(right)) {
     Serial.println(F("Maze: right side open, turn right"));
     rotateRight90();
-    moveForward(AFTER_TURN_FORWARD_CM);
+    moveForwardCheckingFront(AFTER_TURN_FORWARD_CM);
   } else {
     Serial.println(F("Maze: dead end, turn around"));
     rotateRight90();
@@ -404,6 +459,36 @@ void leftWallFollowStep() {
   delay(10);
   float right = readUltrasonicCm(ECHO_RIGHT);
 
+  if (front > 0.0 && front < EMERGENCY_FRONT_CM) {
+    emergencyEscape();
+    previousControlMs = 0;
+    previousError = 0.0;
+    return;
+  }
+
+  if (leftWallLost(left)) {
+    leftOpenCount++;
+    if (leftOpenCount == 1) {
+      Serial.println(F("Left opening suspected"));
+    }
+
+    if (leftOpenCount >= LEFT_OPEN_CONFIRM_COUNT) {
+      Serial.println(F("Left opening confirmed"));
+      leftOpenCount = 0;
+      handleLeftOpening();
+      previousControlMs = 0;
+      previousError = 0.0;
+      return;
+    }
+
+    stopRobot();
+    previousControlMs = 0;
+    previousError = 0.0;
+    return;
+  } else if (leftOpenCount > 0) {
+    leftOpenCount = 0;
+  }
+
   if (frontBlocked(front)) {
     Serial.print(F("Front blocked check: front="));
     Serial.print(front, 1);
@@ -415,34 +500,27 @@ void leftWallFollowStep() {
     return;
   }
 
-  if (leftWallLost(left)) {
-    handleLeftOpening();
-    previousControlMs = 0;
-    previousError = 0.0;
-    return;
-  }
-
   const __FlashStringHelper *action = F("FORWARD");
   float error = left - leftRange.target;
   int turnSpeed = 0;
   int forwardSpeed = FORWARD_SPEED;
+  if (front > frontRange.wallThreshold && front < FRONT_CAUTION_CM) {
+    forwardSpeed = FRONT_CAUTION_SPEED;
+  }
 
   if (left >= SIDE_STRONG_CORRECTION_CM && left < SIDE_WALL_MISSING_CM) {
     action = F("FAR WALL - STRONG STEER LEFT");
     turnSpeed = STRONG_TURN_SPEED;
-    forwardSpeed = CORRECTION_FORWARD_SPEED;
     my_robot.MoveTurnUpLeft(forwardSpeed, turnSpeed);
   } else if (left > leftRange.maxValue) {
     action = F("TOO FAR - STEER LEFT");
     float derivative = (error - previousError) / dt;
     turnSpeed = pidTurnSpeed(error, derivative);
-    forwardSpeed = CORRECTION_FORWARD_SPEED;
     my_robot.MoveTurnUpLeft(forwardSpeed, turnSpeed);
   } else if (left < leftRange.minValue) {
     action = F("TOO CLOSE - STEER RIGHT");
     float derivative = (error - previousError) / dt;
     turnSpeed = pidTurnSpeed(error, derivative);
-    forwardSpeed = CORRECTION_FORWARD_SPEED;
     my_robot.MoveTurnUpRight(forwardSpeed, turnSpeed);
   } else {
     my_robot.MoveForward(forwardSpeed);

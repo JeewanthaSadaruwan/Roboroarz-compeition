@@ -50,7 +50,7 @@ const float RL_TRIM = 1.00;
 const float RR_TRIM = 1.00;
 
 const float OPENING_ADVANCE_CM = 5.0;
-const float AFTER_TURN_FORWARD_CM = 10.0;
+const float AFTER_TURN_FORWARD_CM = 5.0;
 struct SensorRange {
   float target;
   float minValue;
